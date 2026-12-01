@@ -394,6 +394,12 @@ app.use(errorHandler);
 
 // ── SERVER STARTUP ────────────────────────────────────────────────────────────
 const PORT = parseInt(process.env.PORT, 10) || 5000;
+// In production the API is only ever reached through nginx (proxy_pass
+// http://127.0.0.1:5000), so it binds to loopback. Binding to all
+// interfaces left :5000 open to the internet, bypassing HTTPS and letting a
+// direct client forge X-Forwarded-For (trust proxy) to dodge rate limits.
+// Override with HOST=0.0.0.0 only if a deployment genuinely needs it.
+const HOST = process.env.HOST || (isProduction ? '127.0.0.1' : undefined);
 
 const startServer = async () => {
   try {
@@ -420,9 +426,9 @@ const startServer = async () => {
     const { startEasyGasCatalogSyncSweep } = require('./services/easyGasCatalogSyncSweep');
     startEasyGasCatalogSyncSweep(pool);
 
-    const server = app.listen(PORT, () => {
+    const server = app.listen(PORT, HOST, () => {
       console.log(
-        `[${new Date().toISOString()}] Server running on port ${PORT} ` +
+        `[${new Date().toISOString()}] Server running on ${HOST || '*'}:${PORT} ` +
         `[${process.env.NODE_ENV || 'development'}]`
       );
     });
