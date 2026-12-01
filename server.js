@@ -71,7 +71,8 @@ const cors     = require('cors');
 const helmet   = require('helmet');
 const compression = require('compression');
 const morgan   = require('morgan');
-const rateLimit = require('express-rate-limit');
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const jwt = require('jsonwebtoken');
 
 const { initializeDatabase, pool }    = require('./config/database');
 const authRoutes                      = require('./routes/authRoutes');
@@ -164,13 +165,39 @@ app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
 // reported "reports page randomly returns 429," not abuse. req.originalUrl
 // is used (not req.path) since this middleware is mounted at '/api' and
 // req.path would already have that prefix stripped.
+//
+// Keying (Dec 2026, ~100 installers): Uzbek mobile carriers put many
+// subscribers behind one CGNAT IP, so a pure per-IP bucket of 100 let a
+// handful of installers filling forms (brand lists, product/car search per
+// keystroke) exhaust it for EVERYONE on that carrier. Requests carrying a
+// VALID JWT are now bucketed per user; only anonymous traffic (and forged /
+// expired tokens, which fail verification) falls back to the per-IP bucket.
+// jwt.verify is a cheap HMAC check — it cannot be bypassed by sending random
+// tokens, since an invalid token is keyed by IP like any anonymous request.
+const RATE_WINDOW_MS = 15 * 60 * 1000;
+const userOrIpKey = (req) => {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) {
+    try {
+      const { id } = jwt.verify(header.slice(7), process.env.JWT_SECRET);
+      if (id) return `user:${id}`;
+    } catch {
+      // invalid/expired token → treated as anonymous below
+    }
+  }
+  return `ip:${ipKeyGenerator(req.ip)}`;
+};
 const globalLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,  // 15 minutes
-  max: 100,
+  windowMs: RATE_WINDOW_MS,
+  // Per authenticated user: ~1 request/second sustained is far above any
+  // human form-filling pace, still a hard cap on a runaway client.
+  // Anonymous per-IP traffic gets a lower (but CGNAT-tolerant) ceiling.
+  limit: (req) => (userOrIpKey(req).startsWith('user:') ? 1000 : 300),
+  keyGenerator: userOrIpKey,
   standardHeaders: true,      // Sends RateLimit-* response headers (RFC 6585)
   legacyHeaders: false,       // Omits deprecated X-RateLimit-* headers
   skip: (req) => req.originalUrl.startsWith('/api/reports'),
-  message: { message: 'Too many requests, please try again in 15 minutes.' }
+  message: { success: false, message: 'Too many requests, please try again in 15 minutes.', errorCode: 'TOO_MANY_REQUESTS' }
 });
 app.use('/api', globalLimiter);
 
@@ -190,14 +217,21 @@ app.use('/api/reports', reportsLimiter);
 
 // ── [6b] AUTH-SPECIFIC RATE LIMITER ──────────────────────────────────────────
 // The login endpoint is the primary target for credential-stuffing attacks.
-// 10 attempts per 15 minutes per IP is strict enough to block automation
-// while rarely affecting legitimate users.
+// Applied ONLY to the credential endpoints (login/register) — it used to wrap
+// all of /api/auth, so every page's profile/avatar fetch (/auth/profile,
+// /auth/profile/photo) burned the 10-per-IP login budget and a shared
+// carrier IP locked everyone out of logging in.
+// Only FAILED attempts count (skipSuccessfulRequests), and the bucket is
+// per IP + username, so brute-forcing one account is still capped at 10
+// failures / 15 min while many installers behind one IP can all sign in.
 const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
+  windowMs: RATE_WINDOW_MS,
+  limit: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => `${ipKeyGenerator(req.ip)}|${String(req.body?.username || '').trim().toLowerCase()}`,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { message: 'Too many login attempts, please try again in 15 minutes.' }
+  message: { success: false, message: 'Too many login attempts, please try again in 15 minutes.', errorCode: 'TOO_MANY_REQUESTS' }
 });
 
 // ── [7] BODY PARSERS ─────────────────────────────────────────────────────────
@@ -225,9 +259,10 @@ app.get('/health', (req, res) => {
 });
 
 // ── API ROUTES ────────────────────────────────────────────────────────────────
-// Auth routes get the stricter authLimiter (10 req/15 min) in addition to
+// Login/register get the stricter authLimiter (10 FAILED attempts/15 min per IP+username) in addition to
 // the global limiter already applied above.
-app.use('/api/auth', authLimiter, authRoutes);
+app.post(['/api/auth/login', '/api/auth/register'], authLimiter);
+app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/warranty', warrantyRoutes);
 app.use('/api/registration-requests', registrationRequestRoutes);
