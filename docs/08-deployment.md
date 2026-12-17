@@ -15,7 +15,7 @@
 | `NODE_ENV` | Optional | Defaults to `development` |
 | `DB_PORT` | Optional | Defaults to 3306 |
 | `DB_POOL_SIZE` | Optional | Defaults to 10 |
-| `JWT_EXPIRE` | Optional | Defaults to `7d` |
+| `JWT_EXPIRE` | Optional | Defaults to `7d`; production uses `90d` |
 | `LOAD_MOCK_DATA` | Optional | Defaults `false`; hard-forced off in production regardless of its value |
 
 There are no partner-integration environment variables anymore — the third-party warranty-sync integration (and every env var it needed) has been fully and permanently removed.
